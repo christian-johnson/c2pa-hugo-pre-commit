@@ -120,6 +120,9 @@ All options are passed via `args:` in `.pre-commit-config.yaml`.
 | `--quality` | `82` | Encoder quality (1–100) for resized JPEG/WebP/AVIF variants |
 | `--data-file` | `data/c2pa-images.json` | JSON data file describing each image's signed variants; read by the render hook to build srcsets |
 | `--public-prefix` | _(derived)_ | URL prefix the outputs are served under. Empty derives it from `--output-dir` by stripping a leading `static/` (e.g. `static/img` → `/img`) |
+| `--digital-source-type` | `digitalCapture` | IPTC digital source type put on the `c2pa.created` action (required by C2PA 2.x; c2patool 0.29+ refuses to sign without it). A bare term such as `screenCapture` or `trainedAlgorithmicMedia` is expanded to the full `http://cv.iptc.org/newscodes/digitalsourcetype/` URL. |
+| `--digital-source-type-for` | _(none)_ | `GLOB=TYPE` override by source filename, e.g. `'*screenshot*=screenCapture'`. Repeatable; first match wins. |
+| `--no-thumbnails` | off | Don't embed C2PA thumbnails. Recommended for web use: each resized variant otherwise also carries its parent's thumbnail, which can make an 800px variant several times its real size. |
 | `--manifest` | _(none)_ | Path to a custom manifest JSON file (see below) |
 
 ### Environment variables

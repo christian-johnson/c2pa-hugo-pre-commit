@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git show-ref *)",
+      "Bash(git ls-remote *)",
+      "Bash(gh release *)",
+      "Bash(git add *)",
+      "Bash(git commit -m 'Fix pre-commit rev in README to match no-prefix tag \\(1.1.0\\) *)",
+      "Bash(git tag *)",
+      "Bash(git push *)",
+      "Bash(git fetch *)",
+      "Bash(git rev-list *)",
+      "Bash(git commit -m 'Add .pre-commit-hooks.yaml for Python entry point *)",
+      "Bash(git ls-tree *)"
+    ]
+  }
+}

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fnmatch
 import hashlib
 import json
 import logging
@@ -25,6 +26,8 @@ logger = logging.getLogger(__name__)
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".webp", ".tiff", ".tif", ".avif"},
 )
+
+IPTC_SOURCE_TYPE_PREFIX = "http://cv.iptc.org/newscodes/digitalsourcetype/"
 
 
 def parse_args() -> argparse.Namespace:
@@ -95,6 +98,34 @@ def parse_args() -> argparse.Namespace:
             "URL prefix under which the output images are served. When empty it is "
             "derived from --output-dir by stripping a leading 'static/' segment "
             "(e.g. static/img -> /img)."
+        ),
+    )
+    parser.add_argument(
+        "--digital-source-type",
+        default="digitalCapture",
+        help=(
+            "IPTC digital source type recorded on the c2pa.created action, which "
+            "C2PA 2.x requires. A bare term (e.g. digitalCapture, screenCapture, "
+            "trainedAlgorithmicMedia) is expanded to the full IPTC URL."
+        ),
+    )
+    parser.add_argument(
+        "--digital-source-type-for",
+        action="append",
+        default=[],
+        metavar="GLOB=TYPE",
+        help=(
+            "Override --digital-source-type for source files whose name matches "
+            "GLOB (e.g. '*screenshot*=screenCapture'). Repeatable; first match wins."
+        ),
+    )
+    parser.add_argument(
+        "--no-thumbnails",
+        action="store_true",
+        help=(
+            "Don't embed C2PA thumbnails. Each thumbnail adds tens of KB, and a "
+            "resized variant carries its parent's too, which can make small web "
+            "variants several times larger than the image itself."
         ),
     )
     parser.add_argument(
@@ -199,7 +230,26 @@ def is_c2pa_signed(path: Path, c2patool: str) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
-def _build_assertions(args: argparse.Namespace, action: str) -> list[dict[str, Any]]:
+def _expand_source_type(term: str) -> str:
+    return term if "://" in term else IPTC_SOURCE_TYPE_PREFIX + term
+
+
+def digital_source_type_for(args: argparse.Namespace, source: Path) -> str:
+    """Return the full IPTC digital source type URL for ``source``."""
+    for rule in args.digital_source_type_for:
+        glob, sep, term = rule.partition("=")
+        if not sep or not glob or not term:
+            sys.exit(f"Invalid --digital-source-type-for {rule!r}; expected GLOB=TYPE")
+        if fnmatch.fnmatch(source.name, glob):
+            return _expand_source_type(term)
+    return _expand_source_type(args.digital_source_type)
+
+
+def _build_assertions(
+    args: argparse.Namespace,
+    action: str,
+    source: Path,
+) -> list[dict[str, Any]]:
     assertions: list[dict[str, Any]] = []
     if args.author_name:
         assertions.append(
@@ -215,29 +265,36 @@ def _build_assertions(args: argparse.Namespace, action: str) -> list[dict[str, A
     assertions.append(
         {
             "label": "c2pa.actions",
-            "data": {"actions": [{"action": action}]},
+            "data": {"actions": [_action(args, action, source)]},
         },
     )
     return assertions
 
 
-def build_fresh_manifest(args: argparse.Namespace) -> dict[str, Any]:
+def _action(args: argparse.Namespace, action: str, source: Path) -> dict[str, Any]:
+    entry: dict[str, Any] = {"action": action}
+    if action == "c2pa.created":
+        entry["digitalSourceType"] = digital_source_type_for(args, source)
+    return entry
+
+
+def build_fresh_manifest(args: argparse.Namespace, source: Path) -> dict[str, Any]:
     """Build a manifest for a de novo signing (c2pa.created)."""
     return {
         "claim_generator": args.claim_generator,
         "alg": args.alg,
         "ta_url": args.tsa_url,
-        "assertions": _build_assertions(args, "c2pa.created"),
+        "assertions": _build_assertions(args, "c2pa.created", source),
     }
 
 
-def build_edited_manifest(args: argparse.Namespace) -> dict[str, Any]:
+def build_edited_manifest(args: argparse.Namespace, source: Path) -> dict[str, Any]:
     """Build a manifest for re-signing a changed source image (c2pa.edited)."""
     return {
         "claim_generator": args.claim_generator,
         "alg": args.alg,
         "ta_url": args.tsa_url,
-        "assertions": _build_assertions(args, "c2pa.edited"),
+        "assertions": _build_assertions(args, "c2pa.edited", source),
     }
 
 
@@ -342,7 +399,7 @@ def write_temp_file(content: str, suffix: str = ".tmp") -> Path:
     return path
 
 
-def sign_image(
+def sign_image(  # noqa: PLR0913, PLR0917
     source: Path,
     output: Path,
     manifest: dict[str, Any],
@@ -350,6 +407,8 @@ def sign_image(
     cert_pem: str,
     c2patool: str,
     parent: Path | None = None,
+    *,
+    thumbnails: bool = True,
 ) -> bool:
     """Sign a single image using c2patool.
 
@@ -358,11 +417,14 @@ def sign_image(
     When ``parent`` is given, it is passed to c2patool as ``--parent`` so the
     signed output carries a ``parentOf`` ingredient linking back to it, forming
     a verifiable provenance chain (full-size signed image -> resized variant).
+    When ``thumbnails`` is False, c2patool is given a settings file that turns
+    off thumbnail generation.
     Returns True on success, False if c2patool reports an error.
     """
     key_path: Path | None = None
     cert_path: Path | None = None
     manifest_path: Path | None = None
+    settings_path: Path | None = None
     try:
         key_path = write_temp_file(key_pem, suffix=".key")
         cert_path = write_temp_file(cert_pem, suffix=".pem")
@@ -374,6 +436,12 @@ def sign_image(
         cmd = [c2patool, str(source), "-m", str(manifest_path)]
         if parent is not None:
             cmd += ["-p", str(parent)]
+        if not thumbnails:
+            settings_path = write_temp_file(
+                "[builder.thumbnail]\nenabled = false\n",
+                suffix=".toml",
+            )
+            cmd += ["--settings", str(settings_path)]
         cmd += ["-o", str(output), "--force"]
         result = subprocess.run(
             cmd,
@@ -385,7 +453,7 @@ def sign_image(
             logger.error("c2patool failed for %s:\n%s", source.name, result.stderr)
             return False
     finally:
-        for p in (key_path, cert_path, manifest_path):
+        for p in (key_path, cert_path, manifest_path, settings_path):
             if p is not None:
                 p.unlink(missing_ok=True)
     return True
@@ -394,12 +462,15 @@ def sign_image(
 def _pick_manifest(
     args: argparse.Namespace,
     custom: dict[str, Any] | None,
+    source: Path,
     *,
     is_changed: bool,
 ) -> dict[str, Any]:
     if custom is not None:
         return dict(custom)
-    return build_edited_manifest(args) if is_changed else build_fresh_manifest(args)
+    if is_changed:
+        return build_edited_manifest(args, source)
+    return build_fresh_manifest(args, source)
 
 
 def _collect_sources(source_dir: Path) -> list[Path]:
@@ -472,7 +543,7 @@ def _sign_variants(
     var_specs: list[tuple[int, Path]],
 ) -> None:
     """Resize and chain-sign each variant as a derivative of base_output."""
-    base = ctx.custom_manifest or build_fresh_manifest(ctx.args)
+    base = ctx.custom_manifest or build_fresh_manifest(ctx.args, source)
     for width, var_out in var_specs:
         fd, tmp_str = tempfile.mkstemp(suffix=source.suffix)
         os.close(fd)
@@ -490,6 +561,7 @@ def _sign_variants(
                 ctx.cert_pem,
                 ctx.c2patool,
                 parent=base_output,
+                thumbnails=not ctx.args.no_thumbnails,
             ):
                 sys.exit(1)
             # Downscaling can inflate some formats (e.g. PNG screenshots). If the
@@ -537,7 +609,12 @@ def _process_one(ctx: SignContext, source: Path, data: dict[str, Any]) -> bool:
     signed = False
     if not up_to_date:
         is_changed = base_output.exists() and prev is not None and prev != source_hash
-        manifest = _pick_manifest(ctx.args, ctx.custom_manifest, is_changed=is_changed)
+        manifest = _pick_manifest(
+            ctx.args,
+            ctx.custom_manifest,
+            source,
+            is_changed=is_changed,
+        )
         already_signed = is_c2pa_signed(source, ctx.c2patool)
         scenario = "changed" if is_changed else ("chain" if already_signed else "fresh")
         sys.stdout.write(f"Signing [{scenario}]: {source.name} -> {base_output.name}\n")
@@ -548,6 +625,7 @@ def _process_one(ctx: SignContext, source: Path, data: dict[str, Any]) -> bool:
             ctx.key_pem,
             ctx.cert_pem,
             ctx.c2patool,
+            thumbnails=not ctx.args.no_thumbnails,
         ):
             sys.exit(1)
         _sign_variants(ctx, source, base_output, var_specs)
